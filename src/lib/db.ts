@@ -66,8 +66,26 @@ let sqliteDb: SqliteDbLike | null = null;
 let schemaInitialized = false;
 let schemaPromise: Promise<void> | null = null;
 
+/**
+ * On serverless hosts each invocation may load a fresh copy of this module, so a
+ * module-level pool would open new connections on every call and exhaust the
+ * database's connection limit. Hanging the pool off `globalThis` lets warm
+ * invocations reuse it, which is what Neon/pgBouncer expect.
+ */
+const PG_POOL_KEY = Symbol.for('jay-journal.pgPool');
+
+function readSharedPgPool(): PgPool | null {
+  const holder = globalThis as unknown as Record<symbol, PgPool | undefined>;
+  return holder[PG_POOL_KEY] ?? null;
+}
+
 async function getPgPool(): Promise<PgPool> {
   if (pgPool) return pgPool;
+  const shared = readSharedPgPool();
+  if (shared) {
+    pgPool = shared;
+    return pgPool;
+  }
   const connStr = getPgUrl();
   if (!connStr) {
     throw new Error('No PostgreSQL DATABASE_URL configured.');
@@ -82,8 +100,15 @@ async function getPgPool(): Promise<PgPool> {
     connectionString: connStr,
     ssl: isLocal ? false : { rejectUnauthorized: false },
     max: 5,
-    idleTimeoutMillis: 20000,
+    idleTimeoutMillis: 10000,
+    connectionTimeoutMillis: 15000,
+    allowExitOnIdle: true,
   });
+  // A dead connection must not poison the pool for warm invocations.
+  pgPool.on('error', () => {
+    /* handled per-query; swallow so the process does not crash */
+  });
+  (globalThis as unknown as Record<symbol, PgPool>)[PG_POOL_KEY] = pgPool;
   return pgPool;
 }
 
@@ -354,6 +379,7 @@ export async function ensureSchema(): Promise<void> {
 /** Test helper: forget the cached connection so a fresh file is used. */
 export function __resetDbForTests(): void {
   pgPool = null;
+  delete (globalThis as unknown as Record<symbol, unknown>)[PG_POOL_KEY];
   sqliteDb = null;
   schemaInitialized = false;
   schemaPromise = null;
